@@ -224,7 +224,8 @@ def run_sharpy(log_likelihood,
             label = "run",
             initial_particles = "prior",
             initial_logZ = 0.0,
-            initial_dlogZ = 0.0
+            initial_dlogZ = 0.0,
+            verbose = True
             ):
     
 
@@ -314,7 +315,8 @@ def run_sharpy(log_likelihood,
         smc_dict[step]['beta']              = float(beta_next)
         beta_prev                           = beta_next
         step                               += 1
-        print("Completed step {}, beta = {:.4f}, ESS = {:.2f}, ".format(step, beta_next, ess, ), end = "\r", flush = True)
+        if verbose:
+            print("Completed step {}, beta = {:.4f}, ESS = {:.2f}, ".format(step, beta_next, ess, ), end = "\r", flush = True)
 
 
     #compute evidence and draw iid samples using rejection sampling

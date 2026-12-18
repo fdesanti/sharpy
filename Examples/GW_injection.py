@@ -132,7 +132,7 @@ boundary_conditions     = priors.boundary_conditions
 parameters_names        = priors.sampled_keys
 
 
-number_of_particles     = 10000
+number_of_particles     = 10000 if SAMPLE_ALL_PARAMETERS else 2000
 step_size               = 0.3
 alpha                   = 0.95
 
