@@ -10,8 +10,8 @@ from sharpy.noise import load_data, generate_data
 
 jax.config.update("jax_enable_x64", True) 
 
-from ripplegw.waveforms import IMRPhenomD
-from ripplegw import ms_to_Mc_eta
+from ripplegw.waveforms.cbc.IMRPhenomD import IMRPhenomD
+from ripplegw.conversions import ms_to_Mc_eta
 
 import sys
 

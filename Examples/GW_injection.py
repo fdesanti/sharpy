@@ -1,5 +1,8 @@
 
 import os
+# Let JAX allocate GPU memory on demand instead of grabbing 75% of it at start-up.
+# Must be set before jax is imported.
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 import jax
 import jax.numpy as jnp
 from functools import partial 
@@ -12,8 +15,10 @@ import sharpy.PSDs
 folder = "GW_injection_example"
  
 id = 0
-def prior(params):
-    return 0.
+
+# True : sample all 11 parameters with the full prior defined below
+# False: sample only chirp mass and mass ratio, everything else fixed at the injected value
+SAMPLE_ALL_PARAMETERS = True
 
 
 psd = sharpy.PSDs.__path__[0] + "/LIGO-P1200087-v18-aLIGO_DESIGN_psd.dat"
@@ -22,29 +27,41 @@ psd = sharpy.PSDs.__path__[0] + "/LIGO-P1200087-v18-aLIGO_DESIGN_psd.dat"
 
 detector_settings = {
         "H1": {
-            "psd_file"  : psd,
-
-            
+            "psd_file"   : psd,
+            "zero_noise" : True,
         },
         "L1": {
-            "psd_file"  : psd, 
+            "psd_file"   : psd,
+            "zero_noise" : True,
         },
         "V1": {
-            "psd_file"  : psd,
+            "psd_file"   : psd,
+            "zero_noise" : True,
         }
             
-        
-
-
-
                 }
 
 
 from sharpy.GW_likelihood import GWNetwork, log_likelihood_det
+from sharpy.prior import (PriorDict, aligned_spin_bbh_priors, sharpy_gw_vector, DeltaFunction, Constraint,
+                   Uniform, Sine, Cosine, UniformInComponentsChirpMass, UniformInComponentsMassRatio,
+                   AlignedSpin, UniformSourceFrame)
 
-# ra, dec, logdistance, theta_jn, phiref, pol, mc, q, tc, chi1, chi2
-truth =  jnp.array([3.0, 1.0, 5.5, jnp.pi/2, jnp.pi, jnp.pi/2, 30.0, 0.7, 0.0, -0.1, 0.1])
-from sharpy.GW_likelihood import GWNetwork, log_likelihood_det
+# Injected signal (bilby parameter names; tc is relative to the trigger time, in s)
+injection = {
+    "ra"                  : 3.0,
+    "dec"                 : 1.0,
+    "luminosity_distance" : np.exp(5.5),   # Mpc
+    "theta_jn"            : np.pi/2,
+    "phase"               : np.pi,
+    "psi"                 : np.pi/2,
+    "chirp_mass"          : 15.0,
+    "mass_ratio"          : 0.7,
+    "tc"                  : 0.0,
+    "chi_1"               : 0.0,
+    "chi_2"               : 0.0,
+}
+truth = sharpy_gw_vector(injection)
 
 gw_network = GWNetwork(detector_settings,
                         injection_parameters=truth,
@@ -52,26 +69,58 @@ gw_network = GWNetwork(detector_settings,
 
 
 batched_detector = gw_network.batched_detector
-log_likelihood   = partial(log_likelihood_det, detector_list=batched_detector)
+full_log_likelihood = partial(log_likelihood_det, detector_list=batched_detector)
 
 
+# Priors, defined as in bilby (see prior.py).
+# Full prior: bilby's aligned-spin BBHPriorDict, with the chirp-mass lower bound lowered from 25
+# to 10 so that it contains the injection (mc = 15), plus a +-0.1 s window on tc.
+full_priors = {
+    "mass_1"              : Constraint(5., 100.),
+    "mass_2"              : Constraint(5., 100.),
+    "chirp_mass"          : UniformInComponentsChirpMass(10., 100.),
+    "mass_ratio"          : UniformInComponentsMassRatio(0.125, 1.),
+    "luminosity_distance" : UniformSourceFrame(1e2, 5e3),
+    "dec"                 : Cosine(),
+    "ra"                  : Uniform(0., 2*np.pi, boundary="periodic"),
+    "theta_jn"            : Sine(),
+    "psi"                 : Uniform(0., np.pi, boundary="periodic"),
+    "phase"               : Uniform(0., 2*np.pi, boundary="periodic"),
+    "chi_1"               : AlignedSpin(a_max=0.99),
+    "chi_2"               : AlignedSpin(a_max=0.99),
+    "tc"                  : Uniform(-0.1, 0.1),
+}
 
-# ra, dec, logdistance, theta_jn, phiref, pol, mc, q, tc, chi1, chi2
+if SAMPLE_ALL_PARAMETERS:
+    priors = PriorDict(full_priors)
+else:
+    # only the masses are sampled (same mass prior and mass_1/mass_2 constraints as above);
+    # every other parameter is fixed (DeltaFunction) at its injected value
+    sampled = ("mass_1", "mass_2", "chirp_mass", "mass_ratio")
+    priors  = PriorDict({
+        **{k: full_priors[k] for k in sampled},
+        **{k: DeltaFunction(v) for k, v in injection.items() if k not in sampled},
+    })
+print(priors)
 
-prior_bounds            = jnp.array([[0., 2*jnp.pi], [-jnp.pi/2, jnp.pi/2], [4.9, 8.7], [0., jnp.pi], [0., 2*jnp.pi], [0., jnp.pi], [25, 35], [0.4, 1.], [-1e-1, 1e-1], [-1., 1.], [-1., 1.]])
-boundary_conditions     = jnp.array([1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0]) #1: periodic, 0: reflective
+# What run_sharpy needs: it samples in the unit cube, the priors enter through the
+# inverse-CDF map inside the wrapped likelihood.
+log_likelihood          = priors.wrap_log_likelihood(full_log_likelihood)
+prior                   = priors.log_prior
+prior_bounds            = priors.prior_bounds
+boundary_conditions     = priors.boundary_conditions
+parameters_names        = priors.sampled_keys
 
 
-number_of_particles     = 9000
+number_of_particles     = 2000
 step_size               = 0.3
 alpha                   = 0.95
 
 
 
-parameters_names        =  ['ra','dec','logdistance','theta_jn','phiref','pol', 'mc','q', 'tc', 'chi1', 'chi2']
-
-
-folder                  = f"{folder}/run_{id}"
+# separate output folders, so the two modes don't overwrite each other
+mode                    = "all_parameters" if SAMPLE_ALL_PARAMETERS else "masses_only"
+folder                  = f"{folder}/{mode}/run_{id}"
 label                   = f"run_{id}"
 
 if not os.path.exists(folder):
@@ -103,14 +152,17 @@ result_dict = run_sharpy(log_likelihood,
 
 
 
-samples     = result_dict['posterior_samples']
+samples     = priors.unit_to_sampled(jnp.array(result_dict['posterior_samples']))  # unit cube -> physical
 logZ, dlogZ = result_dict['logZ'], result_dict['dlogZ']
+# with Constraint priors, sharpy's prior is not renormalised: convert to bilby's convention
+logZ        = logZ - priors.log_constraint_fraction()
+print("logZ = {:.2f} +/- {:.2f}".format(logZ, dlogZ))
                     
 
 from corner import corner
 fig = corner(np.array(samples), 
             show_titles    =True,
-            truths     = truth,
+            truths     = [injection[k] for k in parameters_names],
             labels          = parameters_names, 
             title_kwargs   = {"fontsize": 12},)
 
