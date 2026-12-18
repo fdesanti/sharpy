@@ -1,6 +1,9 @@
 *
+!sharpy/
 !sharpy/PSDs/
 !sharpy/PSDs/**
+!sharpy/ASDs/
+!sharpy/ASDs/**
 !sharpy/*.py
 !pyproject.toml
 !README.md

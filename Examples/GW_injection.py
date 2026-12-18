@@ -1,8 +1,9 @@
 
 import os
-# Let JAX allocate GPU memory on demand instead of grabbing 75% of it at start-up.
-# Must be set before jax is imported.
+
+import sharpy.ASDs
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+
 import jax
 import jax.numpy as jnp
 from functools import partial 
@@ -14,7 +15,7 @@ import sharpy
 import sharpy.PSDs
 folder = "GW_injection_example"
  
-id = 0
+id = "o4_asds"
 
 # True : sample all 11 parameters with the full prior defined below
 # False: sample only chirp mass and mass ratio, everything else fixed at the injected value
@@ -23,19 +24,28 @@ SAMPLE_ALL_PARAMETERS = True
 
 psd = sharpy.PSDs.__path__[0] + "/LIGO-P1200087-v18-aLIGO_DESIGN_psd.dat"
 
+asd_ligo = sharpy.ASDs.__path__[0] + "/aligo_O4low.txt"
+asd_virgo = sharpy.ASDs.__path__[0] + "/avirgo_O4high_NEW.txt"
 
+# sampling rate (Hz) of the data; the likelihood band is [f_lower, f_upper] = [20, sampling_rate/2] by default
+sampling_rate = 1024
+
+SNR = 20
 
 detector_settings = {
         "H1": {
-            "psd_file"   : psd,
+            "asd_file"   : asd_ligo,
+            "sampling_rate" : sampling_rate,
             "zero_noise" : True,
         },
         "L1": {
-            "psd_file"   : psd,
+            "asd_file"   : asd_ligo,
+            "sampling_rate" : sampling_rate,
             "zero_noise" : True,
         },
         "V1": {
-            "psd_file"   : psd,
+            "asd_file"   : asd_virgo,
+            "sampling_rate" : sampling_rate,
             "zero_noise" : True,
         }
             
@@ -51,7 +61,7 @@ from sharpy.prior import (PriorDict, aligned_spin_bbh_priors, sharpy_gw_vector, 
 injection = {
     "ra"                  : 3.0,
     "dec"                 : 1.0,
-    "luminosity_distance" : np.exp(5.5),   # Mpc
+    "luminosity_distance" : 1.0,   # Mpc; placeholder, rescaled below to give network_snr
     "theta_jn"            : np.pi/2,
     "phase"               : np.pi,
     "psi"                 : np.pi/2,
@@ -61,11 +71,16 @@ injection = {
     "chi_1"               : 0.0,
     "chi_2"               : 0.0,
 }
-truth = sharpy_gw_vector(injection)
+
+# optimal network SNR of the injection: the luminosity distance is rescaled to match it,
+# with all other parameters fixed. Set to None to inject at the distance given above.
+network_snr = 20.0
 
 gw_network = GWNetwork(detector_settings,
-                        injection_parameters=truth,
+                        injection_parameters = sharpy_gw_vector(injection),
+                        target_snr           = network_snr,
                         )
+injection["luminosity_distance"] = float(gw_network.luminosity_distance)
 
 
 batched_detector = gw_network.batched_detector
@@ -86,8 +101,8 @@ full_priors = {
     "theta_jn"            : Sine(),
     "psi"                 : Uniform(0., np.pi, boundary="periodic"),
     "phase"               : Uniform(0., 2*np.pi, boundary="periodic"),
-    "chi_1"               : AlignedSpin(a_max=0.99),
-    "chi_2"               : AlignedSpin(a_max=0.99),
+    "chi_1"               : DeltaFunction(0.0),
+    "chi_2"               : DeltaFunction(0.0),
     "tc"                  : Uniform(-0.1, 0.1),
 }
 
@@ -103,6 +118,11 @@ else:
     })
 print(priors)
 
+d_prior = full_priors["luminosity_distance"]
+if not (d_prior.minimum <= injection["luminosity_distance"] <= d_prior.maximum):
+    print("WARNING: injected luminosity distance {:.1f} Mpc is outside the prior [{}, {}] Mpc".format(
+          injection["luminosity_distance"], d_prior.minimum, d_prior.maximum))
+
 # What run_sharpy needs: it samples in the unit cube, the priors enter through the
 # inverse-CDF map inside the wrapped likelihood.
 log_likelihood          = priors.wrap_log_likelihood(full_log_likelihood)
@@ -112,7 +132,7 @@ boundary_conditions     = priors.boundary_conditions
 parameters_names        = priors.sampled_keys
 
 
-number_of_particles     = 2000
+number_of_particles     = 10000
 step_size               = 0.3
 alpha                   = 0.95
 

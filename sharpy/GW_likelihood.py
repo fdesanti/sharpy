@@ -33,6 +33,11 @@ class GWDetector:
     ---------
     name : string
         Name of the detector. Use GWDetector.get_detector_name to see a list of available values.
+    psd_file : string, optional
+        Path to a two-column text file (frequency [Hz], PSD [1/Hz]).
+    asd_file : string, optional
+        Path to a two-column text file (frequency [Hz], ASD [1/sqrt(Hz)]). It is squared
+        internally to obtain the PSD. Give at most one of psd_file and asd_file.
     """
 
     # in order, we have:
@@ -41,7 +46,8 @@ class GWDetector:
     def __init__(self,
                  name,
                  datafile           = None,
-                 psd_file           = 'None',
+                 psd_file           = None,
+                 asd_file           = None,
                  psd_method         = 'welch',
                  T                  = 2.0,
                  trigtime           = 1126259462.4,
@@ -77,8 +83,15 @@ class GWDetector:
         if name not in self.available_detectors.keys():
             raise ValueError("Not valid argument ({}) for 'name' parameter.".format(name))
 
+        if psd_file is not None and asd_file is not None:
+            raise ValueError("Give at most one of 'psd_file' and 'asd_file' for detector {}.".format(name))
+
         self.datafile         = datafile
         self.psd_file         = psd_file
+        self.asd_file         = asd_file
+        # the noise curve file actually read, and whether it holds an ASD (squared on loading) or a PSD
+        self.noise_curve_file = asd_file if asd_file is not None else psd_file
+        self.is_asd           = asd_file is not None
         self.psd_method       = psd_method
         self.sampling_rate    = sampling_rate
         self.flow             = flow
@@ -108,21 +121,22 @@ class GWDetector:
                                              chunk_size       = self.T,
                                              trigtime         = self.trigtime,
                                              sampling_rate    = self.sampling_rate,
-                                             psd_file         = self.psd_file,
+                                             psd_file         = self.noise_curve_file,
+                                             asd              = self.is_asd,
                                              psd_method       = self.psd_method,
                                              download_data    = self.download_data,
                                              datalen_download = self.datalen_download,
                                              channel          = self.channel,
                                              gwpy_tag         = self.gwpy_tag)
         else:
-            self.Times, self.TimeSeries, self.Frequency, self.FrequencySeries, self.PowerSpectralDensity, self.mesa_object = generate_data(self.psd_file,
+            self.Times, self.TimeSeries, self.Frequency, self.FrequencySeries, self.PowerSpectralDensity, self.mesa_object = generate_data(self.noise_curve_file,
                                                             T = self.T,
                                                             starttime     = self.Epoch,
                                                             sampling_rate = self.sampling_rate,
                                                             fmin          = self.flow,
                                                             fmax          = self.fhigh,
                                                             zero_noise    = self.zero_noise,
-                                                            asd           = False)
+                                                            asd           = self.is_asd)
             
         
 
@@ -213,13 +227,21 @@ class GWNetwork:
     ---------
     detectors : list
         List of GWDetector objects.
+    injection_parameters : array, optional
+        sharpy parameter vector of the signal to inject.
+    target_snr : float, optional
+        If given, the luminosity distance of the injection is rescaled so that the optimal
+        network SNR equals target_snr, all other parameters fixed. The rescaled distance is
+        stored in self.luminosity_distance and in self.injection_parameters.
     """
     def __init__(self, detectors_setting,
                        injection_parameters = None,
+                       target_snr           = None,
                         ):
-        
+
         self.detectors_settings = detectors_setting
         self.injection_parameters = injection_parameters
+        self.target_snr           = target_snr
         self.list_of_detectors_necessary_parameters = [ "FrequencySeries", 
                                                         "TwoDeltaTOverN", 
                                                         "sigmasq",
@@ -239,10 +261,41 @@ class GWNetwork:
         
         self.batched_detector = self.construct_batched_detectors()
 
+        if self.target_snr is not None and self.injection_parameters is None:
+            raise ValueError("target_snr requires injection_parameters.")
+
         if self.injection_parameters is not None:
+            if self.target_snr is not None:
+                self.injection_parameters = self.rescale_distance_to_snr(self.injection_parameters, self.target_snr)
+            self.luminosity_distance = jnp.exp(self.injection_parameters[2])
             print("Injecting signal with parameters: ", self.injection_parameters)
             self.batched_detector, self.snr = self.inject_signal_in_noise()
             print("Injected signal with SNR: ", self.snr)
+
+
+    def network_optimal_snr(self, params):
+        """Optimal network SNR, sqrt(sum_i <h_i|h_i>), of the signal with parameters params (noise-independent)."""
+        evaluated_template = template(params, self.batched_detector.Frequency[0]) # Assuming all detectors have the same frequency array
+
+        def single_detector_snr_sq(detector_dictionary):
+            h  = project_waveform(params, evaluated_template, detector_dictionary)
+            df = detector_dictionary.Frequency[1] - detector_dictionary.Frequency[0]
+            return 4.0*df*jnp.sum(jnp.conj(h)*h/detector_dictionary.PowerSpectralDensity).real
+
+        return jnp.sqrt(jnp.sum(jax.vmap(single_detector_snr_sq)(self.batched_detector)))
+
+
+    def rescale_distance_to_snr(self, params, target_snr):
+        """
+        Return params with the luminosity distance changed so that the optimal network SNR is target_snr.
+        The strain scales as 1/d_L, hence d_L,new = d_L * SNR(d_L) / target_snr.
+        """
+        snr        = self.network_optimal_snr(params)
+        old_dist   = jnp.exp(params[2])                           # params[2] = log(d_L/Mpc)
+        params     = params.at[2].add(jnp.log(snr/target_snr))
+        print("Rescaled luminosity distance from {:.1f} Mpc (SNR {:.2f}) to {:.1f} Mpc (SNR {:.2f})".format(
+              float(old_dist), float(snr), float(jnp.exp(params[2])), float(target_snr)))
+        return params
 
 
     def inject_signal_in_noise(self, ):
@@ -263,11 +316,13 @@ class GWNetwork:
         self.detectors = [GWDetector(name, 
                                     channel          = self.detectors_settings[name]['channel'] if 'channel' in self.detectors_settings[name] else None, 
                                     psd_file         = self.detectors_settings[name]['psd_file'] if 'psd_file' in self.detectors_settings[name] else None,
+                                    asd_file         = self.detectors_settings[name]['asd_file'] if 'asd_file' in self.detectors_settings[name] else None,
                                     datafile         = self.detectors_settings[name]['data_file'] if 'data_file' in self.detectors_settings[name] else None,
                                     T                = self.detectors_settings[name]['duration'] if 'duration' in self.detectors_settings[name] else 2.0,
                                     sampling_rate    = self.detectors_settings[name]['sampling_rate'] if 'sampling_rate' in self.detectors_settings[name] else 1024,
-                                    flow             = self.detectors_settings[name]['f_lower'] if 'f_lowr' in self.detectors_settings[name] else 20.0,
-                                    fhigh            = self.detectors_settings[name]['f_upper'] if 'f_high' in self.detectors_settings[name] else 512.0,
+                                    flow             = self.detectors_settings[name]['f_lower'] if 'f_lower' in self.detectors_settings[name] else 20.0,
+                                    # default upper cutoff: the Nyquist frequency, sampling_rate/2
+                                    fhigh            = self.detectors_settings[name]['f_upper'] if 'f_upper' in self.detectors_settings[name] else self.detectors_settings[name].get('sampling_rate', 1024)/2.,
                                     trigtime         = self.detectors_settings[name]['trigger_time'] if 'trigger_time' in self.detectors_settings[name] else 1126259462.4,
                                     download_data    = self.detectors_settings[name]['download_data'] if 'download_data' in self.detectors_settings[name] else False, 
                                     datalen_download = self.detectors_settings[name]['datalen_download'] if 'datalen_download' in self.detectors_settings[name] else 32, 

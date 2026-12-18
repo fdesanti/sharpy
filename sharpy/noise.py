@@ -209,6 +209,7 @@ def load_data(fname,
               trigtime         = None,
               sampling_rate    = 4096,
               psd_file         = None,
+              asd              = False,
               psd_method       = 'welch',
               download_data    = 0,
               datalen_download = 64,
@@ -228,7 +229,9 @@ def load_data(fname,
     :param psd_file: path to the power spectral density of the detector, *optional*. If *None*, the PSD is estimated from the input data
      through the Welch method
     :type psd_file: string or *None*
-    
+    :param asd: set *True* if *psd_file* is really an amplitude spectral density (ASD), which is then squared
+    :type asd: bool
+
     :return:
         - times of the data segment to analyze (seconds)
         - windowed time domain data segment (has length *chunk_size* and extends to one second after *trigtime*)
@@ -360,7 +363,8 @@ def load_data(fname,
         # load the PSD file, if given
         sys.stdout.write("Using precomputed power spectrum\n")
         f, psd = np.loadtxt(psd_file,unpack=True)
-        
+        if asd: psd = psd**2
+
         # interpolate the PSD over the relevant frequencies
         powerspectrum = interp1d(f, psd, bounds_error=False, fill_value=np.inf)(frequencies)
         
